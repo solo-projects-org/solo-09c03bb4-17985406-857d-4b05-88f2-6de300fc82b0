@@ -14,8 +14,9 @@ meta  数据版本号：每次已提交的更正/补分/建账 +1，分表带上
    批内或库内目标位置冲突（含互换场景）→ 整批退回，库内无任何改动。
 2. 新旧题位细则相同 → 分数随图走；细则不同 → 清空分数，新题位待评。
 3. 补分必须带细则编号，且与图当前题位细则一致，否则整批退回。
-4. 整场分表按同一读事务（同一份已提交数据）生成；卷内题位集齐且
-   无待评分才给总分，否则 total_score 为 null。
+4. 整场分表与 /images 在同一个显式只读事务内取版号并取数（同一份已提交快照）；
+   卷内题位集齐且无待评分才给总分，否则 total_score 为 null。
+5. 查库次数不随答卷数增长：分表固定为「版号 + 一次全量 LEFT JOIN」两条查询。
 """
 from __future__ import annotations
 
@@ -84,6 +85,20 @@ def init_db(conn: sqlite3.Connection) -> None:
 def get_version(conn: sqlite3.Connection) -> int:
     row = conn.execute("SELECT version FROM meta WHERE id = 1").fetchone()
     return int(row["version"])
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """显式只读事务：首次读取时固定一份已提交快照，事务内所有查询同源。
+
+    WAL 模式下读事务不阻塞写者，调图/补分可并发提交；本事务看不到其后提交，
+    因此版号、题图归属与分数一定来自同一份数据。
+    """
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.rollback()  # 只读事务，结束即释放快照，不写入
 
 
 @contextmanager
@@ -415,12 +430,13 @@ def submit_scores(conn: sqlite3.Connection, items: list[dict]) -> dict:
 # ---------------------------------------------------------------- 查询
 
 def list_images(conn: sqlite3.Connection) -> list[dict]:
-    rows = conn.execute(
-        "SELECT i.image_id, i.sheet_code, a.paper_type, i.slot, i.rule_id, i.score "
-        "FROM images i JOIN answer_sheets a ON a.sheet_code = i.sheet_code "
-        "ORDER BY i.sheet_code, i.slot, i.image_id"
-    ).fetchall()
-    version = get_version(conn)
+    with read_snapshot(conn):
+        version = get_version(conn)
+        rows = conn.execute(
+            "SELECT i.image_id, i.sheet_code, a.paper_type, i.slot, i.rule_id, i.score "
+            "FROM images i JOIN answer_sheets a ON a.sheet_code = i.sheet_code "
+            "ORDER BY i.sheet_code, i.slot, i.image_id"
+        ).fetchall()
     return [
         {
             "image_id": r["image_id"],
@@ -446,50 +462,68 @@ def list_sheets(conn: sqlite3.Connection) -> list[dict]:
 
 
 def get_score_table(conn: sqlite3.Connection) -> dict:
-    """整场分表：同一读连接内完成，全部数据来自同一份已提交快照。"""
-    version = get_version(conn)
-    sheets = conn.execute(
-        "SELECT sheet_code, paper_type FROM answer_sheets ORDER BY sheet_code"
-    ).fetchall()
-    result: list[dict] = []
-    for sheet in sheets:
-        rule_rows = conn.execute(
-            "SELECT slot, rule_id FROM slot_rules WHERE paper_type = ?",
-            (sheet["paper_type"],),
+    """整场分表：一个只读快照内一次性取齐，查库次数与答卷数无关。
+
+    固定两条查询（版号 + 全量 LEFT JOIN），与答卷数无关。answer_sheets 为左表：
+    尚未配置题位的卷型也会列出（空 rows）；slot_rules 出题位、images 出图与分，
+    无图的题位照列并标 needs_grading。每卷是否集齐、总分在内存中汇总；未集齐不给总分。
+    """
+    with read_snapshot(conn):
+        version = get_version(conn)
+        rows = conn.execute(
+            "SELECT a.sheet_code, a.paper_type, r.slot, r.rule_id, "
+            "       i.image_id, i.score "
+            "FROM answer_sheets a "
+            "LEFT JOIN slot_rules r ON r.paper_type = a.paper_type "
+            "LEFT JOIN images i ON i.sheet_code = a.sheet_code AND i.slot = r.slot "
+            "ORDER BY a.sheet_code, r.slot, i.image_id"
         ).fetchall()
-        image_map = {
-            r["slot"]: r
-            for r in conn.execute(
-                "SELECT slot, image_id, score FROM images WHERE sheet_code = ?",
-                (sheet["sheet_code"],),
-            ).fetchall()
-        }
-        rows: list[dict] = []
-        total = 0
-        complete = True
-        for rr in sorted(rule_rows, key=lambda r: natural_key(r["slot"])):
-            img = image_map.get(rr["slot"])
-            score = img["score"] if img is not None else None
-            if img is None or score is None:
-                complete = False
-            if score is not None:
-                total += score
-            rows.append(
-                {
-                    "slot": rr["slot"],
-                    "rule_id": rr["rule_id"],
-                    "image_id": img["image_id"] if img is not None else None,
-                    "score": score,
-                    "needs_grading": img is None or score is None,
-                }
-            )
+
+    sheets: dict[str, dict] = {}
+    for r in rows:
+        sheet = sheets.get(r["sheet_code"])
+        if sheet is None:
+            sheet = sheets[r["sheet_code"]] = {
+                "sheet_code": r["sheet_code"],
+                "paper_type": r["paper_type"],
+                "total_score": 0,
+                "complete": True,
+                "rows": [],
+            }
+        if r["slot"] is None:  # 卷型尚无题位：仍列答卷，空 rows 照出
+            continue
+        score = r["score"]
+        needs_grading = r["image_id"] is None or score is None
+        if needs_grading:
+            sheet["complete"] = False
+        else:
+            sheet["total_score"] += score
+        sheet["rows"].append(
+            {
+                "slot": r["slot"],
+                "rule_id": r["rule_id"],
+                "image_id": r["image_id"],
+                "score": score,
+                "needs_grading": needs_grading,
+            }
+        )
+
+    result: list[dict] = []
+    for sheet in sheets.values():
+        # 按题位自然排序（Q2 在 Q10 前），稳定处理重名题位
+        rows_sorted = sorted(
+            sheet["rows"], key=lambda row: natural_key(row["slot"])
+        )
+        if not sheet["complete"]:
+            sheet["total_score"] = None
         result.append(
             {
                 "sheet_code": sheet["sheet_code"],
                 "paper_type": sheet["paper_type"],
-                "total_score": total if complete else None,
-                "complete": complete,
-                "rows": rows,
+                "total_score": sheet["total_score"],
+                "complete": sheet["complete"],
+                "rows": rows_sorted,
             }
         )
+    result.sort(key=lambda s: s["sheet_code"])
     return {"version": version, "sheets": result}

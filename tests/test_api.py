@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -287,3 +288,173 @@ def test_empty_slot_blocks_total(client):
     assert sheet["total_score"] is None
     q2 = next(row for row in sheet["rows"] if row["slot"] == "Q2")
     assert q2["image_id"] is None and q2["score"] is None and q2["needs_grading"] is True
+
+
+def test_score_table_and_images_snapshot_consistent(client):
+    """读取中途提交调图，分表/明细仍来自同一份快照：图不重复、版号同源。"""
+    _bootstrap(client)
+    from app import store
+    from app.db import connect
+
+    db_path = os.environ["GRADING_DB"]
+    read_conn = connect(db_path)
+    write_conn = connect(db_path)
+    hits = {"n": 0}
+    swap_done = {"v": None}
+
+    class InjectAfterFirstSheet:
+        def execute(self, sql, *args, **kwargs):
+            row = read_conn.execute(sql, *args, **kwargs)
+            if "LEFT JOIN images" in sql and hits["n"] == 0:
+                hits["n"] += 1
+                # 在分表读取之后、结果组装之前，另一连接提交一次互换
+                res = store.correct_images(write_conn, [
+                    {"image_id": "IMG-003", "new_paper_type": "A",
+                     "new_sheet_code": "S-A01", "new_slot": "Q2"},
+                    {"image_id": "IMG-004", "new_paper_type": "B",
+                     "new_sheet_code": "S-B01", "new_slot": "Q2"},
+                ])
+                swap_done["v"] = res["version"]
+            return row
+
+        def __getattr__(self, name):
+            return getattr(read_conn, name)
+
+    try:
+        table = store.get_score_table(InjectAfterFirstSheet())
+    finally:
+        read_conn.close()
+
+    assert hits["n"] == 1, "插入逻辑未命中"
+    assert table["version"] == swap_done["v"] - 1  # 快照版本，未混入新提交
+    placements = [
+        (s["sheet_code"], row["slot"], row["score"])
+        for s in table["sheets"] for row in s["rows"] if row["image_id"]
+    ]
+    image_ids = [row["image_id"] for s in table["sheets"] for row in s["rows"] if row["image_id"]]
+    assert len(image_ids) == len(set(image_ids)), f"同一图出现多次: {placements}"
+
+    # /images 同样：在版号读取后提交一次补分，明细仍应与所报版号同源
+    hits["n"] = 0
+    read2 = connect(db_path)
+    write2 = connect(db_path)
+
+    class InjectAfterVersion:
+        def execute(self, sql, *args, **kwargs):
+            row = read2.execute(sql, *args, **kwargs)
+            if "SELECT version FROM meta" in sql and hits["n"] == 0:
+                hits["n"] += 1
+                res = store.submit_scores(write2, [
+                    {"image_id": "IMG-006", "rule_id": "R4", "score": 7},
+                ])
+                swap_done["v2"] = res["version"]
+            return row
+
+        def __getattr__(self, name):
+            return getattr(read2, name)
+
+    try:
+        images = store.list_images(InjectAfterVersion())
+    finally:
+        read2.close()
+        write2.close()
+
+    assert hits["n"] == 1
+    vs = {img["version"] for img in images}
+    assert vs <= {swap_done["v2"] - 1}, f"明细混入新提交: {vs}"
+    by_image = {img["image_id"]: (img["sheet_code"], img["slot"], img["score"]) for img in images}
+    assert by_image["IMG-006"][2] is None  # 快照内仍未补分
+    assert len(by_image) == len(images), "同一图在明细中出现多次"
+
+
+def test_score_table_query_count_independent_of_sheet_count(client):
+    """查库次数恒定：只有版号 + 一条全量联查，不随答卷数增长。"""
+    from app import store
+    from app.db import connect
+
+    client.post("/admin/paper-types", json=[{"paper_type": "A", "name": "A卷"}])
+    with store.write_tx(connect(os.environ["GRADING_DB"])) as _:
+        pass
+    # 建 40 份答卷、5 个题位
+    conn = connect(os.environ["GRADING_DB"])
+    with store.write_tx(conn):
+        conn.execute("INSERT OR IGNORE INTO paper_types(paper_type,name) VALUES ('Z','Z卷')")
+        conn.executemany(
+            "INSERT OR IGNORE INTO answer_sheets(sheet_code,paper_type) VALUES (?, 'Z')",
+            [(f"D{i:03d}",) for i in range(40)],
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO slot_rules(paper_type,slot,rule_id) VALUES ('Z',?,?)",
+            [(f"Q{j}", f"R{j}") for j in range(1, 6)],
+        )
+    conn.close()
+
+    class Counting:
+        def __init__(self, c): self.conn, self.n = c, 0
+        def execute(self, sql, *a, **k):
+            self.n += 1
+            return self.conn.execute(sql, *a, **k)
+        def __getattr__(self, name): return getattr(self.conn, name)
+
+    c = connect(os.environ["GRADING_DB"])
+    counter = Counting(c)
+    table = store.get_score_table(counter)
+    c.close()
+    assert counter.n <= 3, f"查库 {counter.n} 次，随答卷数增长"
+    assert len(table["sheets"]) >= 40
+    # 空题位照列：每卷 5 行，全部待评
+    sampled = [s for s in table["sheets"] if s["sheet_code"].startswith("D")]
+    for s in sampled:
+        assert len(s["rows"]) == 5
+        assert s["complete"] is False and s["total_score"] is None
+
+
+def test_score_table_under_concurrent_commits(client):
+    """多线程压测：读者反复取分表，写者反复互换/补分，响应内图不重复、版号自洽。"""
+    _bootstrap(client)
+    from app import store
+    from app.db import connect
+
+    db_path = os.environ["GRADING_DB"]
+    stop = threading.Event()
+    errors: list[str] = []
+
+    def reader():
+        conn = connect(db_path)
+        try:
+            while not stop.is_set():
+                table = store.get_score_table(conn)
+                version = table["version"]
+                ids = [row["image_id"] for s in table["sheets"] for row in s["rows"]
+                       if row["image_id"]]
+                if len(ids) != len(set(ids)):
+                    errors.append(f"重复图: {ids}")
+                if store.get_version(conn) < version:
+                    errors.append("版号回退")
+        finally:
+            conn.close()
+
+    def writer(seed):
+        conn = connect(db_path)
+        try:
+            for k in range(60):
+                if k % 3 == 0:
+                    store.correct_images(conn, [
+                        {"image_id": "IMG-001", "new_paper_type": "B", "new_sheet_code": "S-B01", "new_slot": "Q1"},
+                        {"image_id": "IMG-002", "new_paper_type": "A", "new_sheet_code": "S-A01", "new_slot": "Q1"},
+                    ])
+                else:
+                    store.submit_scores(conn, [{"image_id": "IMG-006", "rule_id": "R4", "score": 7}])
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=reader) for _ in range(3)]
+    w = threading.Thread(target=writer, args=(0,))
+    for t in threads:
+        t.start()
+    w.start()
+    w.join()
+    stop.set()
+    for t in threads:
+        t.join()
+    assert not errors, errors[:5]

@@ -23,10 +23,14 @@
    细则不同 → 分数清空，新题位置为待评（即使日后再移回，分数也不会自动恢复，需重新补分）。
 4. **补分强校验细则**：补报必须带 `image_id` + `rule_id` + `score`，
    细则编号与图**当前**题位细则不一致（或图不存在）→ 整批退回，不产生部分写入。
-5. **整场分表**：`GET /score-table` 在同一读事务内生成，归属与题分来自同一份已提交数据，
-   可反复取；逐卷逐题位列图号、细则、分数、待补标记，**只有该卷全部题位有图且无待评分才给
-   `total_score`，否则为 `null`**。
-6. 写事务统一 `BEGIN IMMEDIATE` + WAL + busy_timeout：写入串行化，读不阻塞写、写不阻塞读；
+5. **整场分表**：`GET /score-table` 与 `GET /images` 都在**显式只读事务**内先取版号再取数，
+   归属、细则、分数与响应版号来自同一份已提交快照；读取期间调图或补分可照常提交，
+   本次响应不会混入其后提交（看得到的是取数开始那一刻的整场状态）。
+6. **取整场不依赖扫齐、查库恒定**：分表固定两条 SQL（版号 + 一次全量联查），
+   查库次数不随答卷数增长；尚未扫描的答卷、无图的空题位都照常列出（`image_id`、
+   `score` 为 null，`needs_grading=true`），只有该卷全部题位有图且无待评分才给
+   `total_score`，否则为 `null`。
+7. 写事务统一 `BEGIN IMMEDIATE` + WAL + busy_timeout：写入串行化，读不阻塞写、写不阻塞读；
    核对/更正期间照常取分、补分，每张分表自带版本号可核对数据是否为同一份。
 
 ## 三、启动（Docker Compose）
@@ -132,9 +136,13 @@ curl -X POST localhost:8000/scores -H 'Content-Type: application/json' -d '{
 curl localhost:8000/score-table
 # version + 每卷 rows（slot/rule_id/image_id/score/needs_grading），
 # complete=true 时 total_score 为题分之和，否则 null
-curl localhost:8000/images          # 图维度明细
+curl localhost:8000/images          # 图维度明细（每条带同一快照的 version）
 curl localhost:8000/health          # 健康检查与当前版本
 ```
+
+分表与图明细可反复拉取；每次响应的 `version` 就是该份数据对应的已提交版本。
+取数期间发生的调图/补分会在下一次请求体现，不会撕裂本次响应。
+未扫齐的答卷也在表中（空 `rows` 或全 `needs_grading`），可直接出整场表。
 
 错误响应统一信封：`{"error": "...", "message": "...", "details": [...]}`，
 状态码：404 未知图/答卷/题位，409 冲突/重复建账，422 细则不符或请求体校验失败。
@@ -142,17 +150,20 @@ curl localhost:8000/health          # 健康检查与当前版本
 ## 五、自测
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 15 个用例全部通过
+.venv/bin/python -m pytest tests/ -q     # 18 个用例全部通过
 ```
 
 覆盖：建账校验与重复初始化拒绝、互换更正随分、跨细则更正清分、批内/库内位置冲突整批回滚、
 未知图/未知题位退回、补分细则不符整批退回、移动后旧细则补分被拒、空位/无分阻断总分、
-集齐后总分计算、分表可重复取与版本递增。
+集齐后总分计算、分表可重复取与版本递增、**读取中途提交调图/补分仍返回单一快照**
+（无重复图、版号同源）、**分表查库次数与答卷数无关**、**多线程读写压力下无重复图/版号自洽**。
 
 ## 六、未完成项 / 边界说明
 
-- 本环境未安装 Docker，`Dockerfile` 与 `docker-compose.yml` 已做 YAML/语法核对，
-  但未在真实 Docker 守护进程上构建运行；本地以 uvicorn 完成了等价的全流程实测。
+- 本环境未安装 Docker（无 `docker`/`podman` 命令），`Dockerfile` 与 `docker-compose.yml`
+  已做 YAML/语法核对，但未在真实 Docker 守护进程上构建运行；本地以 uvicorn 完成了等价的全流程实测。
+- 分表在内存中汇总：5000 份答卷 × 10 题位（5 万行）实测约 0.4 秒、3 次查库。若单场答卷规模
+  到达数万份以上，可再加一层按版本的缓存；当前设计优先保证同一快照与查库恒定。
 - 建账接口按“仅空表初始化”设计，不提供基础数据的在线修改（题图归属的修改走 `/corrections`）。
 - 分数按非负整数处理；如考试允许小数或负分，需调整 `ScoreItem.score` 与库内 CHECK 约束。
 - 未做鉴权，默认部署在成绩组内网；如需对外开放应加 API Key/网关认证。
